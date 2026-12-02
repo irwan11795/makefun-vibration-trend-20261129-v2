@@ -1,752 +1,184 @@
 #!/usr/bin/env python3
-"""Vibration trend classifier - parameterized fresh implementation.
+"""Vibration trend classifier — fresh implementation, round 5.
 
-Stdlib only. Deterministic (no randomness, no time, no set/dict order).
-Reads .in files from MAKEFUN_INPUT_DIR, writes .out to MAKEFUN_OUTPUT_DIR.
-Input: {"timestamps": [...], "values": [...]}.
-Output: {"label": ..., "onset_time": ...}.
+Stdlib only. Deterministic: no randomness, no wall clock, no set or dict
+iteration order anywhere. Reads one JSON line per case from
+MAKEFUN_INPUT_DIR (default /input), writes one JSON line per case to
+MAKEFUN_OUTPUT_DIR (default /output): {"label": ..., "onset_time": ...}.
 
-Design (from the study doc + the reference approach):
-- log10 transform; floor/active split; glitch removal (level only).
-- Rules A/B (active count / span), rule C (tail-only departure) first.
-- Change detection: O(N) best-step scan (z-score) and/or threshold
-  crossing on the smoothed active series.
-- Shape from the post-onset segment (thirds + slope): spike (peak far
-  above final level, final back near baseline), rise (post-onset keeps
-  climbing), else step (flat at a new plateau).
-- Onset: walk-back for spikes; midpoint crossing for steps; line-fit
-  back-extrapolation (rate-adaptive clamp, no fixed 7-day cap) for rises.
-- Confirmation gate from the onset: >=6 pre spanning >=10d, >=7 post
-  spanning >=14d, post magnitude above baseline.
+Pipeline, in order: log10 transform; floor/active split by the largest
+qualifying log-space gap; rules A/B on the active readings; isolated
+glitch removal; rule C on the tail; a two-sample t-scan for the best
+split; shape call (rise/step/spike) from level crossings; onset from a
+quadratic/line back-extrapolation averaged with a flat-ramp-flat model
+fit; a confirmation gate on pre/post span and magnitude; a standalone
+spike fallback; otherwise no_change.
 """
+
 import json
 import math
 import os
 import sys
 
-PARAMS = {'confirm_gate': True, 'confirm_win': 5, 'detect': 'stepscan', 'floor': 'gap', 'gate_pre_n': 5, 'gate_pre_span': 7.0, 'mag_min': 0.075, 'onset_rise': 'qb3', 'qb3_floor': 2.0, 'rise_min': 0.12, 'rule_c_thr': 0.15, 'rule_c_v3': True, 'seg3_avg': True, 'seg3_gate': True, 'seg3_onset': True, 'seg3_step_f_min': 0.2, 'seg3_trust': True, 'seg3_trust_d': 15.0, 'seg3_trust_rpp': 0.01, 'shape': 'trans4', 'slope_thr': 0.08, 'spike_base_frac': 0.25, 'spike_min_len': 3, 'spike_pre_glitch': True, 'spike_sm_min': 0.22, 'step_z': 5.0, 'thresh_k': 3.0, 'trans4_d5_min': 4.0, 'trans4_d5_thr': 7.0, 'trans4_gap_cap': 5.0, 'trans4_s_thr': 0.1, 'trans90_thr': 8.0, 'trans_days': 4.0}
+PARAMS = {
+    "confirm_gate": True,
+    "confirm_win": 5,
+    "detect": "stepscan",
+    "floor": "gap",
+    "floor_cap": 0.3,
+    "floor_gap_min": 0.2,
+    "gate_pre_n": 5,
+    "gate_pre_span": 7.0,
+    "gate_post_span": 14.0,
+    "glitch_agree": 0.2,
+    "glitch_dev": 0.5,
+    "line_bound": 0.05,
+    "mag_min": 0.075,
+    "mag_big": 0.3,
+    "onset_rise": "qb3",
+    "qb3_floor": 2.0,
+    "qb3_maxback": 10.0,
+    "rise_min": 0.12,
+    "rule_c_thr": 0.15,
+    "rule_c_v3": True,
+    "seg3_avg": True,
+    "seg3_disagree": 3.5,
+    "seg3_gate": True,
+    "seg3_onset": True,
+    "seg3_step_f_min": 0.2,
+    "seg3_trust": True,
+    "seg3_trust_d": 15.0,
+    "seg3_trust_rpp": 0.01,
+    "shape": "trans4",
+    "slope_thr": 0.08,
+    "spike_base_frac": 0.25,
+    "spike_min_len": 3,
+    "spike_post_max": 0.3,
+    "spike_pre_glitch": True,
+    "spike_sm_min": 0.22,
+    "spike_standalone": True,
+    "step_z": 5.0,
+    "step_z_lo": 4.0,
+    "thresh_k": 3.0,
+    "trans4_d5_min": 4.0,
+    "trans4_d5_thr": 7.0,
+    "trans4_gap_cap": 5.0,
+    "trans4_s_thr": 0.1,
+    "trans90_thr": 8.0,
+    "trans_days": 4.0,
+    "walk_margin": 0.05,
+}
 
 
-def median(a):
-    s = sorted(a)
+def med(xs):
+    """Median of a non-empty sequence (0.0 for empty)."""
+    s = sorted(xs)
     n = len(s)
     if n == 0:
         return 0.0
     m = n // 2
     if n % 2:
         return s[m]
-    return (s[m - 1] + s[m]) / 2.0
+    return 0.5 * (s[m - 1] + s[m])
 
 
-def med_filter(y, w=5):
+def smooth(y):
+    """Centred median filter, width 5, window shrunk at the edges."""
     n = len(y)
-    h = w // 2
     out = []
     for i in range(n):
-        lo = i - h
+        lo = i - 2
         if lo < 0:
             lo = 0
-        hi = i + h + 1
+        hi = i + 3
         if hi > n:
             hi = n
-        out.append(median(y[lo:hi]))
+        out.append(med(y[lo:hi]))
     return out
 
 
-def floor_gap(v, y):
-    """Split low inactive (floor) readings from active ones.
+def split_floor(vals, logs):
+    """Separate low inactive (floor) readings from active ones.
 
-    Largest gap in log space that is a genuine low cluster (gap >= 0.15
-    dex, lower max at most half the upper median, lower max <= 0.16
-    absolute, >= 2 lower readings). Prefer the largest lower cluster.
-    Fallback: absolute threshold v < 0.16.
-    Returns (active_indices, floor_indices)."""
-    n = len(y)
-    order = sorted(range(n), key=lambda i: y[i])
-    sy = [y[i] for i in order]
+    The sorted log-values are scanned for gaps, largest first. A gap is
+    accepted as the floor boundary when every reading below it is
+    genuinely low in raw units (at or below the floor cap). Trying the
+    gaps largest-first matters: a step between two real operating levels
+    makes a bigger gap than the floor boundary, but its low side is a
+    real level (raw above the cap), so it is rejected and the search
+    continues to the smaller floor gap instead of giving up.
+    """
+    n = len(logs)
+    order = sorted(range(n), key=lambda i: logs[i])
+    svals = [logs[i] for i in order]
     cands = []
-    for k in range(n - 1):
-        g = sy[k + 1] - sy[k]
-        if g >= 0.15:
-            cands.append((g, k))
-    cands.sort(key=lambda gc: (-gc[0], gc[1]))
-    best = None
-    for g, k in cands:
-        lo_idx = order[:k + 1]
-        hi_idx = order[k + 1:]
-        if len(lo_idx) < 2:
+    for i in range(n - 1):
+        g = svals[i + 1] - svals[i]
+        if g >= PARAMS["floor_gap_min"]:
+            cands.append((g, i))
+    cands.sort(reverse=True)
+    for _g, i in cands:
+        low = order[:i + 1]
+        hi = order[i + 1:]
+        if not low or not hi:
             continue
-        lo_max = sy[k]
-        hi_med = median([y[i] for i in hi_idx])
-        if lo_max <= hi_med - 0.30103 and (10 ** lo_max) <= 0.16:
-            if best is None or len(lo_idx) > best[0]:
-                best = (len(lo_idx), g, k)
-    if best is not None:
-        _, _, k = best
-        return sorted(order[k + 1:]), sorted(order[:k + 1])
-    act = [i for i in range(n) if v[i] >= 0.16]
-    fl = [i for i in range(n) if v[i] < 0.16]
-    return act, fl
+        if max(vals[j] for j in low) <= PARAMS["floor_cap"]:
+            return sorted(hi)
+    return list(range(n))
 
 
-def floor_ref(y):
-    """Crude floor drop (reference approach): drop readings whose log
-    value is more than 1.2 dex below the median log value."""
-    m = median(y)
-    return [i for i in range(len(y)) if y[i] >= m - 1.2]
+def drop_glitch(t, y):
+    """Drop isolated one-reading outliers from the level analysis.
 
-
-def remove_glitches(t, y):
-    """Drop isolated single-reading outliers (deviate from both
-    neighbours while the neighbours agree). Interior only."""
+    A reading is a glitch when it sits far from both neighbours while
+    the neighbours agree with each other. Endpoints are judged against
+    the two readings next to them. Timestamps are kept by the caller:
+    glitches still count for rules A/B.
+    """
+    dev = PARAMS["glitch_dev"]
+    agree = PARAMS["glitch_agree"]
     n = len(y)
-    if n < 3:
-        return list(range(n))
     keep = []
     for i in range(n):
+        bad = False
         if 0 < i < n - 1:
-            d1 = y[i] - y[i - 1]
-            d2 = y[i] - y[i + 1]
-            if d1 * d2 > 0 and abs(d1) > 0.5 and abs(d2) > 0.5 \
-                    and abs(y[i - 1] - y[i + 1]) < 0.25:
-                continue
-        keep.append(i)
+            a, b, c = y[i - 1], y[i], y[i + 1]
+            bad = (abs(b - a) > dev and abs(b - c) > dev
+                   and abs(a - c) < agree)
+        elif i == 0 and n >= 3:
+            b, c, d = y[0], y[1], y[2]
+            bad = (abs(b - c) > dev and abs(b - d) > dev
+                   and abs(c - d) < agree)
+        elif i == n - 1 and n >= 3:
+            a, b, c = y[n - 3], y[n - 2], y[n - 1]
+            bad = (abs(c - b) > dev and abs(c - a) > dev
+                   and abs(b - a) < agree)
+        if not bad:
+            keep.append(i)
     return keep
 
 
-def best_step(t, s):
-    """Best upward step split on smoothed log series s (prefix sums).
-    Returns (k, shift, z) with >=6 pre and >=7 post, or None."""
-    n = len(s)
-    if n < 13:
-        return None
-    pref = [0.0]
-    pref2 = [0.0]
-    for v in s:
-        pref.append(pref[-1] + v)
-        pref2.append(pref2[-1] + v * v)
-    total = pref[n]
-    total2 = pref2[n]
-    best = None
-    for k in range(6, n - 6):
-        npre = k
-        npost = n - k
-        mpre = pref[k] / npre
-        mpost = (total - pref[k]) / npost
-        shift = mpost - mpre
-        if shift <= 0:
-            continue
-        ss_pre = pref2[k] - npre * mpre * mpre
-        ss_post = (total2 - pref2[k]) - npost * mpost * mpost
-        dof = npre + npost - 2
-        if dof <= 0:
-            continue
-        var = (ss_pre + ss_post) / dof
-        if var < 1e-12:
-            var = 1e-12
-        se = math.sqrt(var * (1.0 / npre + 1.0 / npost))
-        z = shift / se if se > 0 else 0.0
-        if best is None or (z, shift) > best[0]:
-            best = ((z, shift), k, shift, z)
-    if best is None:
-        return None
-    _, k, shift, z = best
-    return k, shift, z
-
-
-def rule_c(t, y):
-    """Rule C: clear upward departure only at the very end, 2-5 elevated
-    active readings, last active time minus the midpoint between the last
-    pre-departure active time and the first elevated tail time < 7 days."""
-    n = len(t)
-    if n < 17:
-        return False
-    base = median(y)
-    L = 0
-    i = n - 1
-    while i >= 0 and y[i] > base + 0.25:
-        L += 1
-        i -= 1
-    if L < 2 or L > 5:
-        return False
-    first_tail = i + 1
-    if first_tail == 0:
-        return False
-    last_pre = t[first_tail - 1]
-    first_elev = t[first_tail]
-    if y[-1] < base + 0.25:
-        return False
-    tail_med = median(y[first_tail:])
-    j = 0
-    while j + 5 <= first_tail:
-        if median(y[j:j + 5]) > tail_med - 0.15:
-            return False
-        j += 1
-    mid = (last_pre + first_elev) / 2.0
-    return (t[-1] - mid) < 7.0
-
-
-def hockey_onset(t, s, base, k):
-    """Hockey-stick breakpoint for a rise onset: flat at `base` until
-    the onset, then a line rising from base. Chooses the breakpoint
-    o in [6, k] that minimises total residual sum of squares, using
-    prefix/suffix sums so the scan is O(N). Unlike threshold or
-    line-extrapolation methods it uses ALL the data, so it tracks
-    slow and accelerating rises whose early slope is far shallower
-    than the late slope (the case that defeats walk-back and line
-    fits, which return onsets 25-45 days late). Returns onset time
-    or None."""
-    n = len(t)
-    if k < 7 or n < 13:
-        return None
-    w = [x - base for x in s]
-    # suffix sums over [o, n)
-    suf_w = [0.0] * (n + 1)
-    suf_uw = [0.0] * (n + 1)
-    suf_u = [0.0] * (n + 1)
-    suf_u2 = [0.0] * (n + 1)
-    suf_w2 = [0.0] * (n + 1)
-    for i in range(n - 1, -1, -1):
-        u = t[i]
-        suf_w[i] = suf_w[i + 1] + w[i]
-        suf_uw[i] = suf_uw[i + 1] + u * w[i]
-        suf_u[i] = suf_u[i + 1] + u
-        suf_u2[i] = suf_u2[i + 1] + u * u
-        suf_w2[i] = suf_w2[i + 1] + w[i] * w[i]
-    # prefix sum of w^2 for the flat-before segment
-    pref_w2 = [0.0] * (n + 1)
-    for i in range(n):
-        pref_w2[i + 1] = pref_w2[i] + w[i] * w[i]
-    hi = k
-    if hi > n - 7:
-        hi = n - 7
-    if hi < 6:
-        return None
-    best = None
-    best_rss = None
-    for o in range(6, hi + 1):
-        rss_before = pref_w2[o]
-        m = n - o
-        uo = t[o]
-        cross = suf_uw[o] - uo * suf_w[o]
-        denom = suf_u2[o] - 2.0 * uo * suf_u[o] + m * uo * uo
-        if denom <= 1e-12 or cross <= 0.0:
-            rss_after = suf_w2[o]
-        else:
-            rss_after = suf_w2[o] - cross * cross / denom
-        rss = rss_before + rss_after
-        if best_rss is None or rss < best_rss:
-            best_rss = rss
-            best = o
-    return t[best] if best is not None else None
-
-
-def walkback(t, s, k, base, margin=0.05):
-    """Walk back from split k while the smoothed series stays above
-    the pre-change baseline + margin. Returns the onset time."""
-    j = k
-    while j > 0 and s[j - 1] > base + margin:
-        j -= 1
-    return t[j]
-
-
-def depart_onset(t, s, base, nz):
-    """First sustained departure from the baseline: the earliest index
-    e such that the median of the next 3 smoothed readings AND the
-    median of the 3 after that are both above base + margin, where
-    margin = max(0.02, 1.5*nz) adapts to the baseline noise. This is
-    the rise/step start without assuming linearity, so it tracks slow
-    and accelerating rises that a fixed 0.05 dex walk-back misses."""
-    margin = max(0.02, 1.5 * nz)
-    n = len(t)
-    for e in range(0, n - 5):
-        if median(s[e:e + 3]) > base + margin and \
-                median(s[e + 3:e + 6]) > base + margin:
-            return t[e]
-    return None
-
-
-def depart_confirmed(t, s, base, nz, o0):
-    """depart_onset plus a sustain confirmation: the level must stay
-    clearly elevated in the 10 days after the departure (median of
-    the smoothed readings in [dep, dep+10d] above base+0.05), and the
-    departure must be plausibly close to the walk-back onset
-    (o0 - 25 <= dep <= o0). A bare noise/cycle bump fails the
-    sustain check; a true rise start passes. Returns onset or None."""
-    dep = depart_onset(t, s, base, nz)
-    if dep is None:
-        return None
-    if dep > o0 or dep < o0 - 25.0:
-        return None
-    n = len(t)
-    j = 0
-    while j < n and t[j] < dep:
-        j += 1
-    win = [s[i] for i in range(j, n) if t[i] - dep <= 10.0]
-    if len(win) < 3:
-        return None
-    if median(win) <= base + 0.05:
-        return None
-    win2 = [s[i] for i in range(j, n)
-            if 10.0 < t[i] - dep <= 20.0]
-    if len(win2) >= 3 and median(win2) <= base + 0.05:
-        return None
-    return dep
-
-
-def _solve3(a):
-    """Solve a 3x3 linear system (rows [c0,c1,c2,rhs]) by Gaussian
-    elimination with partial pivoting. Returns None if singular."""
-    m = [row[:] for row in a]
-    n = 3
-    for col in range(n):
-        piv = max(range(col, n), key=lambda r: abs(m[r][col]))
-        if abs(m[piv][col]) < 1e-12:
+def solve3(rows):
+    """Solve a 3x3 linear system (Gaussian elimination, partial pivot)."""
+    a = [r[:] for r in rows]
+    for c in range(3):
+        p = c
+        for r in range(c + 1, 3):
+            if abs(a[r][c]) > abs(a[p][c]):
+                p = r
+        if abs(a[p][c]) < 1e-12:
             return None
-        m[col], m[piv] = m[piv], m[col]
-        pv = m[col][col]
-        for r in range(col + 1, n):
-            f = m[r][col] / pv
-            for c in range(col, n + 1):
-                m[r][c] -= f * m[col][c]
-    x = [0.0] * n
-    for r in range(n - 1, -1, -1):
-        s = m[r][n] - sum(m[r][c] * x[c] for c in range(r + 1, n))
-        x[r] = s / m[r][r]
-    return x
+        a[c], a[p] = a[p], a[c]
+        for r in range(3):
+            if r != c:
+                f = a[r][c] / a[c][c]
+                for cc in range(c, 4):
+                    a[r][cc] -= f * a[c][cc]
+    return [a[i][3] / a[i][i] for i in range(3)]
 
 
-def quad_onset(t, y, o0, pre_med):
-    """Refine a rise onset by fitting a QUADRATIC to the early rise
-    (first ~15 smoothed readings, at most 40 days after o0) and taking
-    where it crosses the pre-change baseline.
-
-    Accelerating rises (level ~ (dt/dur)^2) are exactly quadratic, so
-    the fit extrapolates back to the true onset where a line fit
-    stays 5-10 days late. The quadratic is used only when it is
-    clearly better than a line (RSS < 0.75x) AND concave-up (the
-    accelerating case); otherwise the line crossing is returned, so
-    linear and slowing rises keep the line behaviour."""
-    n = len(t)
-    j0 = 0
-    while j0 < n and t[j0] < o0:
-        j0 += 1
-    if j0 >= n:
-        return o0
-    j1 = j0
-    while j1 + 1 < n and (j1 + 1 - j0) < 15 and t[j1 + 1] - o0 <= 40.0:
-        j1 += 1
-    m = j1 - j0 + 1
-    if m < 6:
-        return o0
-    # centred variable u = t - o0; fit y = A + B*u + C*u^2 and y = A + B*u
-    su = su2 = su3 = su4 = sy = suy = su2y = 0.0
-    for i in range(j0, j1 + 1):
-        u = t[i] - o0
-        yy = y[i]
-        u2 = u * u
-        su += u
-        su2 += u2
-        su3 += u2 * u
-        su4 += u2 * u2
-        sy += yy
-        suy += u * yy
-        su2y += u2 * yy
-    # linear fit (2x2)
-    den = m * su2 - su * su
-    if abs(den) < 1e-12:
-        return o0
-    bl = (m * suy - su * sy) / den
-    al = (sy - bl * su) / m
-    rss_l = 0.0
-    for i in range(j0, j1 + 1):
-        u = t[i] - o0
-        d = y[i] - (al + bl * u)
-        rss_l += d * d
-    # quadratic fit (3x3)
-    sol = _solve3([[float(m), su, su2, sy],
-                   [su, su2, su3, suy],
-                   [su2, su3, su4, su2y]])
-    if sol is None:
-        return o0
-    aq, bq, cq = sol
-    rss_q = 0.0
-    for i in range(j0, j1 + 1):
-        u = t[i] - o0
-        d = y[i] - (aq + bq * u + cq * u * u)
-        rss_q += d * d
-    if cq <= 0.0 or rss_q >= 0.75 * rss_l:
-        # not a clear accelerating curve: fall back to the line
-        if bl <= 1e-9:
-            return o0
-        on = o0 + (pre_med - al) / bl
-        if on < o0 - 30.0:
-            on = o0 - 30.0
-        if on > o0:
-            on = o0
-        if on < t[0]:
-            on = t[0]
-        return on
-    # quadratic crossing of pre_med: aq + bq*u + cq*u^2 = pre_med
-    # (u <= 0 root, closest to 0)
-    c0 = aq - pre_med
-    disc = bq * bq - 4.0 * cq * c0
-    if disc < 0.0:
-        return o0
-    sq = math.sqrt(disc)
-    roots = [(-bq - sq) / (2.0 * cq), (-bq + sq) / (2.0 * cq)]
-    cand = [u for u in roots if u <= 0.0]
-    if not cand:
-        return o0
-    u = max(cand)
-    on = o0 + u
-    if on < o0 - 30.0:
-        on = o0 - 30.0
-    if on < t[0]:
-        on = t[0]
-    return on
-
-
-def quad2_onset(t, s, o0, base, t90):
-    """Refine a rise onset by fitting a QUADRATIC to the transition
-    segment [o0, t90] (first time the smoothed series reaches 90% of
-    the final level) and taking where it crosses the baseline.
-
-    Accelerating rises (level ~ (dt/dur)^2) are exactly quadratic, so
-    the fit extrapolates back to the true onset where a line fit
-    stays 5-10 days late. Only used for slow transitions
-    (t90 - o0 > 8 days, where the line is late); the quadratic is
-    accepted only when clearly better than a line (RSS < 0.7x) AND
-    concave-up; otherwise the line crossing is returned."""
-    n = len(t)
-    if t90 is None or t90 - o0 <= 8.0:
-        return None
-    j0 = 0
-    while j0 < n and t[j0] < o0:
-        j0 += 1
-    j1 = 0
-    while j1 < n and t[j1] < t90:
-        j1 += 1
-    m = j1 - j0
-    if m < 6:
-        return None
-    su = su2 = su3 = su4 = sy = suy = su2y = 0.0
-    for i in range(j0, j1):
-        u = t[i] - o0
-        yy = s[i]
-        u2 = u * u
-        su += u
-        su2 += u2
-        su3 += u2 * u
-        su4 += u2 * u2
-        sy += yy
-        suy += u * yy
-        su2y += u2 * yy
-    den = m * su2 - su * su
-    if abs(den) < 1e-12:
-        return None
-    bl = (m * suy - su * sy) / den
-    al = (sy - bl * su) / m
-    rss_l = 0.0
-    for i in range(j0, j1):
-        u = t[i] - o0
-        d = s[i] - (al + bl * u)
-        rss_l += d * d
-    sol = _solve3([[float(m), su, su2, sy],
-                   [su, su2, su3, suy],
-                   [su2, su3, su4, su2y]])
-    if sol is None:
-        return None
-    aq, bq, cq = sol
-    rss_q = 0.0
-    for i in range(j0, j1):
-        u = t[i] - o0
-        d = s[i] - (aq + bq * u + cq * u * u)
-        rss_q += d * d
-    if cq <= 0.0 or rss_q >= 0.7 * rss_l:
-        return None
-    c0 = aq - base
-    disc = bq * bq - 4.0 * cq * c0
-    if disc < 0.0:
-        return None
-    sq = math.sqrt(disc)
-    roots = [(-bq - sq) / (2.0 * cq), (-bq + sq) / (2.0 * cq)]
-    cand = [u for u in roots if u <= 0.0]
-    if not cand:
-        return None
-    u = max(cand)
-    on = o0 + u
-    if on < o0 - 25.0 or on < t[0]:
-        return None
-    return on
-
-
-def rule_c3(t, y, P):
-    """Variant C with a 1-skip trailing run: the very last reading
-    may dip below threshold (a low noise draw on an elevated
-    reading), so one non-elevated reading at the end is skipped.
-    The last elevated reading must still be within 2 days of the
-    end, and the midpoint check uses the first elevated reading of
-    the (possibly skipped) run, so the 7-day boundary cases are
-    unchanged."""
-    base = median(y)
-    if P.get("rule_c_base", "median") == "minq":
-        nb = max(6, len(y) // 4)
-        base = min(base, median(y[:nb]))
-    n = len(y)
-    thr = P.get("rule_c_thr", 0.25)
-    L = 0
-    i = n - 1
-    skipped = 0
-    while i >= 0:
-        if y[i] > base + thr:
-            L += 1
-            i -= 1
-        elif L == 0 and skipped == 0 and i == n - 1:
-            skipped += 1
-            i -= 1
-        else:
-            break
-    if L < 2 or L > 5:
-        return False
-    # the 1-skip is only trusted for a 3+ reading tail: a 2-reading
-    # elevation with a dipped last reading is a restart transient
-    # (no_change), not a rule-C departure.
-    if skipped and L < 3:
-        return False
-    if t[-1] - t[n - 1 - skipped] > 2.0:
-        return False
-    first = i + 1
-    if first == 0:
-        return False
-    mid = (t[first - 1] + t[first]) / 2.0
-    if t[-1] - mid >= 7.0:
-        return False
-    pre = y[max(0, first - 10):first]
-    if len(pre) >= 5 and median(pre) - base > 0.12:
-        return False
-    return True
-
-
-def rule_c2(t, y, P):
-    """Rule C v2: clear upward departure only at the very end, 2-5
-    elevated active readings, last active time minus the midpoint
-    between the last pre-departure active time and the first elevated
-    tail time < 7 days.
-
-    Difference from v1: instead of requiring that NO earlier 5-reading
-    window median exceed tail_med - 0.15 (which a single restart
-    transient trips, because tail_med is low when most tail readings
-    are only +0.3), require the median of the readings immediately
-    before the tail run to be flat at the baseline. A transient decays
-    back, so the pre-tail median is baseline; a genuine earlier
-    step/rise (including a late accelerating rise) leaves the pre-tail
-    median elevated, so rule C is correctly rejected."""
-    n = len(t)
-    if n < 17:
-        return False
-    base = median(y)
-    thr = P.get("rule_c_thr", 0.25)
-    L = 0
-    i = n - 1
-    while i >= 0 and y[i] > base + thr:
-        L += 1
-        i -= 1
-    if L < 2 or L > 5:
-        return False
-    first_tail = i + 1
-    if first_tail == 0:
-        return False
-    last_pre = t[first_tail - 1]
-    first_elev = t[first_tail]
-    if y[-1] < base + thr:
-        return False
-    pn = P.get("rule_c_pre_n", 10)
-    pre = y[max(0, first_tail - pn):first_tail]
-    if len(pre) >= 3 and median(pre) > base + P.get("rule_c_pre_max",
-                                                    0.12):
-        return False
-    mid = (last_pre + first_elev) / 2.0
-    return (t[-1] - mid) < 7.0
-
-
-def line_onset(t, y, o0, pre_med, mode, bound=0.05):
-    """Refine a rise onset by fitting a line to the early rise and
-    taking where it crosses the pre-change baseline.
-
-    Uses the first ~12 readings after o0 (at most 30 days). Mode
-    "line7" clamps the correction to 7 days before o0 (the old
-    behaviour); "linefree" clamps it to the rate-adaptive bound
-    bound/slope days (the time needed to rise `bound` dex at the
-    fitted rate), capped at 60 days and at the series start."""
-    n = len(t)
-    j0 = 0
-    while j0 < n and t[j0] < o0:
-        j0 += 1
-    if j0 >= n:
-        return o0
-    j1 = j0
-    while j1 + 1 < n and (j1 + 1 - j0) < 12 and t[j1 + 1] - o0 <= 30.0:
-        j1 += 1
-    if j1 - j0 < 3:
-        return o0
-    m = j1 - j0 + 1
-    st = sy = stt = sty = 0.0
-    for i in range(j0, j1 + 1):
-        st += t[i]
-        sy += y[i]
-        stt += t[i] * t[i]
-        sty += t[i] * y[i]
-    den = m * stt - st * st
-    if abs(den) < 1e-12:
-        return o0
-    b = (m * sty - st * sy) / den
-    a = (sy - b * st) / m
-    if b <= 1e-9:
-        return o0
-    on = (pre_med - a) / b
-    if on < t[0]:
-        on = t[0]
-    if on > o0:
-        on = o0
-    if mode == "line7":
-        if on < o0 - 7.0:
-            on = o0 - 7.0
-    else:  # linefree: rate-adaptive bound
-        max_back = bound / b
-        if max_back > 60.0:
-            max_back = 60.0
-        if on < o0 - max_back:
-            on = o0 - max_back
-    return on
-
-
-def step_onset_mid(t, s, k, pre_med, post_med):
-    """Onset of a step: where the smoothed series crosses the midpoint
-    between the pre and post medians, sustained, nearest to k.
-    Interpolated between the bracketing readings."""
-    mid = (pre_med + post_med) / 2.0
-    n = len(s)
-    best_j = None
-    for j in range(1, n):
-        if s[j - 1] < mid <= s[j]:
-            nxt = s[j:j + 3]
-            if len(nxt) >= 2 and median(nxt) <= mid:
-                continue
-            if best_j is None or abs(t[j] - t[k]) < abs(t[best_j] - t[k]):
-                best_j = j
-    if best_j is None:
-        return t[k]
-    if s[best_j] > s[best_j - 1]:
-        f = (mid - s[best_j - 1]) / (s[best_j] - s[best_j - 1])
-        if 0.0 <= f <= 1.0:
-            return t[best_j - 1] + f * (t[best_j] - t[best_j - 1])
-    return t[best_j]
-
-
-def detect_spike(t, y, s, P=None):
-    """Find a multi-reading elevation that recovers toward the
-    pre-elevation baseline. Works on the RAW (glitch-removed) series
-    so a brief spike is not erased by the median filter. Returns
-    onset time or None.
-
-    v2 (P given): baseline from the first quarter of the series (the
-    first half is inflated when the spike itself occupies much of it);
-    the smoothed peak must clear base + spike_sm_min (a restart
-    transient is too brief for the median filter to lift); the group
-    must contain >= spike_plateau_n readings within
-    spike_plateau_tol of the group max (a transient peaks at its
-    first reading and decays, so it has no plateau); groups shorter
-    than spike_min_len are rejected."""
-    if P is None:
-        P = {}
-    n = len(t)
-    if n < 13:
-        return None
-    # baseline: median of the first quarter (robust to a spike that
-    # occupies much of the first half)
-    frac = P.get("spike_base_frac", 0.5)
-    nb = max(6, int(n * frac))
-    base = median(y[:nb])
-    # elevated readings: raw value above base + 0.2 dex
-    elev = [i for i in range(n) if y[i] > base + 0.2]
-    if len(elev) < 2:
-        return None
-    # group consecutive elevated readings (allow a 1-reading gap)
-    groups = []
-    cur = [elev[0]]
-    for i in elev[1:]:
-        if i - cur[-1] <= 2:
-            cur.append(i)
-        else:
-            groups.append(cur)
-            cur = [i]
-    groups.append(cur)
-    min_len = P.get("spike_min_len", 0)
-    for g in groups:
-        if min_len:
-            if len(g) < min_len:
-                continue
-        elif len(g) < 3 and (t[g[-1]] - t[g[0]]) < 2.0:
-            continue
-        a = g[0]
-        b = g[-1]
-        if a < 6:
-            continue
-        if t[a - 1] - t[0] < 10.0:
-            continue
-        if len(range(a, n)) < 7:
-            continue
-        if t[-1] - t[a] < 14.0:
-            continue
-        after = y[b + 1:]
-        if len(after) < 3:
-            continue
-        if median(after) - base > 0.2:
-            continue
-        # smoothed-peak filter: the elevation must survive the
-        # median filter (a 2-4 reading transient does not)
-        sm_min = P.get("spike_sm_min", 0.0)
-        if sm_min:
-            pk_sm = max(s[a:b + 1]) if b >= a else 0.0
-            if pk_sm - base < sm_min:
-                continue
-        # plateau: >= spike_plateau_n group readings near the max
-        pn = P.get("spike_plateau_n", 0)
-        if pn:
-            gmax = max(y[i] for i in g)
-            tol = P.get("spike_plateau_tol", 0.08)
-            near = sum(1 for i in g if y[i] >= gmax - tol)
-            if near < pn:
-                continue
-        # onset: first elevated reading, refined by walk-back on the
-        # smoothed series
-        on = walkback(t, s, a, base)
-        if P.get("spike_onset_refine"):
-            # depart-style refine: earliest sustained departure in
-            # [a-8, a] on the smoothed series
-            nz = median([abs(x - base) for x in s[:a]]) if a > 0 else 0.0
-            margin = max(0.02, 1.5 * nz)
-            lo = max(0, a - 8)
-            for e in range(lo, a):
-                if e + 5 < n and median(s[e:e + 3]) > base + margin \
-                        and median(s[e + 3:e + 6]) > base + margin:
-                    if on - t[e] <= 10.0:
-                        on = t[e]
-                    break
-        return on
-    return None
-
-
-def thirds(seg):
-    th = len(seg) // 3
-    if th < 1:
-        th = 1
-    return median(seg[:th]), median(seg[-th:])
-
-
-def slope_of(t, y):
-    """Least-squares slope (dex/day) of y vs t."""
+def slope(t, y):
+    """Least-squares slope of y against t (dex per day)."""
     n = len(t)
     if n < 3:
         return 0.0
@@ -762,7 +194,299 @@ def slope_of(t, y):
     return (n * sty - st * sy) / den
 
 
-def _seg3_g(u, shape):
+def edge_meds(seg):
+    """Median of the first third and median of the last third."""
+    th = len(seg) // 3
+    if th < 1:
+        th = 1
+    return med(seg[:th]), med(seg[-th:])
+
+
+def best_split(tc, sm):
+    """Best single split of the smoothed series by two-sample t.
+
+    Scans every split with at least 6 readings on each side, using
+    prefix sums so the whole scan is O(N). Only upward shifts count.
+    Returns (index, mean shift, t) or None when nothing is positive.
+    """
+    n = len(tc)
+    if n < 13:
+        return None
+    ps = [0.0]
+    ps2 = [0.0]
+    for v in sm:
+        ps.append(ps[-1] + v)
+        ps2.append(ps2[-1] + v * v)
+    best = None
+    for k in range(6, n - 5):
+        s1 = ps[k]
+        q1 = ps[n] - s1
+        m1 = s1 / k
+        m2 = q1 / (n - k)
+        sh = m2 - m1
+        if sh <= 0:
+            continue
+        s2 = ps2[k]
+        q2 = ps2[n] - s2
+        vp = s2 - s1 * s1 / k
+        vq = q2 - q1 * q1 / (n - k)
+        sp2 = (vp + vq) / max(n - 2, 1)
+        if sp2 <= 0:
+            continue
+        se = math.sqrt(sp2 * (1.0 / k + 1.0 / (n - k)))
+        if se <= 0:
+            continue
+        z = sh / se
+        if best is None or z > best[2]:
+            best = (k, sh, z)
+    return best
+
+
+def walk_to_base(tc, sm, k, base, margin):
+    """Walk left from index k while the smoothed series stays above
+    base + margin; return the time where it first left the baseline."""
+    j = k
+    while j > 0 and sm[j - 1] > base + margin:
+        j -= 1
+    return tc[j]
+
+
+def line_cross(tc, yc, o0, base):
+    """Refine a rise onset by fitting a line to the early rise.
+
+    Fits the first ~12 readings after o0 (within 30 days) and takes
+    where the line crosses the pre-change baseline. The pull-back is
+    capped by the rate-adaptive bound (0.05 dex at the fitted rate,
+    at most 60 days) and by the series start.
+    """
+    n = len(tc)
+    j0 = 0
+    while j0 < n and tc[j0] < o0:
+        j0 += 1
+    if j0 >= n:
+        return o0
+    j1 = j0
+    while j1 + 1 < n and (j1 + 1 - j0) < 12 and tc[j1 + 1] - o0 <= 30.0:
+        j1 += 1
+    if j1 - j0 < 3:
+        return o0
+    m = j1 - j0 + 1
+    st = sy = stt = sty = 0.0
+    for i in range(j0, j1 + 1):
+        st += tc[i]
+        sy += yc[i]
+        stt += tc[i] * tc[i]
+        sty += tc[i] * yc[i]
+    den = m * stt - st * st
+    if abs(den) < 1e-12:
+        return o0
+    b = (m * sty - st * sy) / den
+    a = (sy - b * st) / m
+    if b <= 1e-9:
+        return o0
+    on = (base - a) / b
+    if on < tc[0]:
+        on = tc[0]
+    if on > o0:
+        on = o0
+    back = PARAMS["line_bound"] / b
+    if back > 60.0:
+        back = 60.0
+    if on < o0 - back:
+        on = o0 - back
+    return on
+
+
+def quad_cross(tc, sm, o0, base, t90):
+    """Quadratic back-extrapolation of the transition onset.
+
+    Fits a line and a quadratic over the transition window (o0 to t90)
+    on the smoothed series. The quadratic is only trusted when it
+    opens upward and beats the line's residual clearly; its crossing
+    with the baseline is then the onset, at most 25 days before o0.
+    """
+    n = len(tc)
+    j0 = 0
+    while j0 < n and tc[j0] < o0:
+        j0 += 1
+    j1 = n - 1
+    if t90 is not None:
+        while j1 > j0 and tc[j1] > t90:
+            j1 -= 1
+    if j1 - j0 + 1 < 6:
+        return None
+    m = su = su2 = su3 = su4 = sy = suy = su2y = 0.0
+    for i in range(j0, j1 + 1):
+        u = tc[i] - o0
+        v = sm[i]
+        m += 1.0
+        su += u
+        su2 += u * u
+        su3 += u * u * u
+        su4 += u * u * u * u
+        sy += v
+        suy += u * v
+        su2y += u * u * v
+    sol = solve3([[float(m), su, su2, sy],
+                  [su, su2, su3, suy],
+                  [su2, su3, su4, su2y]])
+    if sol is None:
+        return None
+    aq, bq, cq = sol
+    rss_q = 0.0
+    for i in range(j0, j1 + 1):
+        u = tc[i] - o0
+        d = sm[i] - (aq + bq * u + cq * u * u)
+        rss_q += d * d
+    den = m * su2 - su * su
+    if abs(den) < 1e-12:
+        return None
+    bl = (m * suy - su * sy) / den
+    al = (sy - bl * su) / m
+    rss_l = 0.0
+    for i in range(j0, j1 + 1):
+        u = tc[i] - o0
+        d = sm[i] - (al + bl * u)
+        rss_l += d * d
+    if cq <= 0.0 or rss_q >= 0.7 * rss_l:
+        return None
+    c0 = aq - base
+    disc = bq * bq - 4.0 * cq * c0
+    if disc < 0.0:
+        return None
+    sq = math.sqrt(disc)
+    roots = [(-bq - sq) / (2.0 * cq), (-bq + sq) / (2.0 * cq)]
+    cand = [u for u in roots if u <= 0.0]
+    if not cand:
+        return None
+    on = o0 + max(cand)
+    if on < o0 - 25.0 or on < tc[0]:
+        return None
+    return on
+
+
+def first_sustained(tc, sm, base, nz, o0):
+    """Earliest sustained departure from the baseline.
+
+    Scans forward for the first index whose next two 3-reading medians
+    both clear base + max(0.02, 1.5 * nz), at or before o0. A lone
+    excursion does not count; the elevation has to hold for 6 readings.
+    """
+    margin = max(0.02, 1.5 * nz)
+    n = len(tc)
+    for e in range(n):
+        if e + 5 >= n:
+            break
+        if tc[e] > o0:
+            break
+        if (med(sm[e:e + 3]) > base + margin
+                and med(sm[e + 3:e + 6]) > base + margin):
+            return tc[e]
+    return None
+
+
+def half_cross(tc, sm, base, pk, pk_i):
+    """Onset of a spike from the half-height bracket midpoint.
+
+    Walks back from the smoothed peak (index pk_i) to where the series
+    first rises above half the peak height, and returns the midpoint
+    of the two readings bracketing that crossing. Unlike a walk-back
+    to the baseline, this is robust to a noisy baseline: the
+    half-height level is set by the peak, not by a threshold just
+    above the baseline, so bimodal noise cannot drag the onset far
+    from the spike. The midpoint also splits wide sampling gaps,
+    which a first-elevated-reading onset cannot do.
+    """
+    half = base + 0.5 * (pk - base)
+    i = pk_i
+    while i > 0 and sm[i - 1] > half:
+        i -= 1
+    if i == 0:
+        return tc[0]
+    return 0.5 * (tc[i - 1] + tc[i])
+
+
+def mid_cross(tc, sm, k, pre_med, post_med):
+    """Step onset: where the smoothed series crosses the midpoint
+    between the pre and post medians, sustained, nearest to the split.
+    Interpolated between the bracketing readings."""
+    mid = (pre_med + post_med) / 2.0
+    n = len(sm)
+    best_j = None
+    for j in range(1, n):
+        if sm[j - 1] < mid <= sm[j]:
+            nxt = sm[j:j + 3]
+            if len(nxt) >= 2 and med(nxt) <= mid:
+                continue
+            if best_j is None or abs(tc[j] - tc[k]) < abs(tc[best_j] - tc[k]):
+                best_j = j
+    if best_j is None:
+        return tc[k]
+    if sm[best_j] > sm[best_j - 1]:
+        f = (mid - sm[best_j - 1]) / (sm[best_j] - sm[best_j - 1])
+        if 0.0 <= f <= 1.0:
+            return tc[best_j - 1] + f * (tc[best_j] - tc[best_j - 1])
+    return tc[best_j]
+
+
+def find_spike(t, y, s):
+    """Find a multi-reading elevation that recovers toward baseline.
+
+    Works on the raw (glitch-removed) series so a brief spike is not
+    erased by the median filter. The baseline comes from the first
+    quarter of the series; a group of elevated readings must be at
+    least 3 long, sit well inside the series, and be followed by a
+    return to near the baseline. A restart transient is too brief for
+    the smoothed peak to clear the bar, so it is rejected.
+    """
+    n = len(t)
+    if n < 13:
+        return None
+    nb = max(6, int(n * PARAMS["spike_base_frac"]))
+    base = med(y[:nb])
+    elev = [i for i in range(n) if y[i] > base + 0.2]
+    if len(elev) < 2:
+        return None
+    groups = []
+    cur = [elev[0]]
+    for i in elev[1:]:
+        if i - cur[-1] <= 2:
+            cur.append(i)
+        else:
+            groups.append(cur)
+            cur = [i]
+    groups.append(cur)
+    for g in groups:
+        if len(g) < PARAMS["spike_min_len"]:
+            continue
+        a = g[0]
+        b = g[-1]
+        if a < 6:
+            continue
+        if t[a - 1] - t[0] < 10.0:
+            continue
+        if n - a < 7:
+            continue
+        if t[-1] - t[a] < 14.0:
+            continue
+        after = y[b + 1:]
+        if len(after) < 3:
+            continue
+        if med(after) - base > 0.2:
+            continue
+        pk_sm = max(s[a:b + 1]) if b >= a else 0.0
+        if pk_sm - base < PARAMS["spike_sm_min"]:
+            continue
+        pk_i = a
+        for i in range(a, b + 1):
+            if s[i] > s[pk_i]:
+                pk_i = i
+        return half_cross(t, s, base, pk_sm, pk_i)
+    return None
+
+
+def ramp_shape(u, shape):
+    """Shaped ramp value at fraction u in [0, 1]."""
     if u <= 0.0:
         return 0.0
     if u >= 1.0:
@@ -774,62 +498,42 @@ def _seg3_g(u, shape):
     return math.sqrt(u)
 
 
-def seg3_fit(tc, series, base, F, o0, t90):
-    """Flat + shaped-ramp + flat segment fit (round 4).
+def ramp_fit(tc, series, base, amp, o0, t90):
+    """Flat + shaped-ramp + flat least-squares fit (model onset).
 
-    The generator's change shapes are all flat -> ramp -> flat-plateau
-    (rise: linear / accel g=f^2 / twostage / slowing g=sqrt(f); step:
-    abrupt / linear ramp / overshoot). This fits that actual model by
-    least squares over candidate (onset o, ramp-end e, shape) and
-    returns the best fit, or None. The fit is done on the RAW
-    (glitch-removed) series: the median filter smears ramp edges and
-    biases the fitted onset, while least squares over ~45 points
-    averages the raw noise out. Deterministic: fixed enumeration
-    order, strict < comparison. Cost is O(#o x #e x window) with the
-    window anchored on (o0, t90), so it is independent of N.
-    Uses: (a) a second onset opinion, averaged 50/50 with the qb3
-    onset for rises and steps (the two estimators have different
-    error structures -- qb3 back-extrapolation is biased by
-    curvature, the model fit is unbiased but noisier -- and the
-    average cancels part of both errors); (b) a third confirmation-
-    gate candidate, so a slow/accel rise whose walk-back anchor is
-    very late is not rejected by the gate for lack of post-onset
-    span. Never used for spikes (a spike is not a ramp)."""
-    if F <= 0 or t90 is None:
+    The generator's changes are all flat, then a ramp, then a flat
+    plateau, so this fits that actual model over candidate
+    (onset, ramp-end, shape) triples, on the raw series: the median
+    filter would smear ramp edges and bias the fitted onset, while
+    least squares over dozens of points averages the raw noise out.
+    Candidate grids and the fit window are capped so the cost does not
+    depend on sampling density (a 30,000-reading case stays fast).
+    """
+    if amp <= 0 or t90 is None:
         return None
     n = len(tc)
     o_all = [i for i in range(n) if o0 - 30.0 <= tc[i] <= o0]
     e_all = [i for i in range(n) if t90 - 3.0 <= tc[i] <= t90 + 12.0]
     if not o_all or not e_all:
         return None
-    # Cap the fit cost so it is independent of sampling density: a
-    # 30,000-reading case has ~250 readings in a 30-day window, and
-    # the naive O(#o x #e x window) fit takes ~30s (cap 1.2s). The
-    # checker tolerance is +-4 days, so a ~1-day candidate grid and
-    # a ~61-point fit window lose nothing. Deterministic thinning
-    # (every k-th index); sparse cases are below the caps already
-    # and are unaffected.
-    def _thin(idxs, max_n):
-        if len(idxs) <= max_n:
+
+    def thin(idxs, cap):
+        if len(idxs) <= cap:
             return idxs
-        step = (len(idxs) + max_n - 1) // max_n
+        step = (len(idxs) + cap - 1) // cap
         return idxs[::step]
-    o_cands = _thin(o_all, 21)
-    e_cands = _thin(e_all, 8)
+
+    o_cands = thin(o_all, 21)
+    e_cands = thin(e_all, 8)
     w_lo = o_all[0]
     w_hi = min(n - 1, e_all[-1] + 15)
     wt = tc[w_lo:w_hi + 1]
     wy = series[w_lo:w_hi + 1]
-    # Thin the fit window ONLY when it is large (>150 points): the
-    # window is the RSS landscape, and thinning a small window flips
-    # near-tied (o,e,shape) minima (syn-036 seed 4). Dense cases
-    # (30,000 readings) have ~400-point windows and must be thinned
-    # for the 1.2s/case cap; sparse cases keep the full window.
     if len(wt) > 150:
         step = len(wt) // 75
         wt = wt[::step]
         wy = wy[::step]
-    best = None  # (rss, o_idx, e_idx, shape)
+    best = None
     for shape in ("lin", "quad", "sqrt"):
         best_shape = None
         for oi in o_cands:
@@ -842,14 +546,14 @@ def seg3_fit(tc, series, base, F, o0, t90):
                 if span <= 0.0:
                     continue
                 rss = 0.0
-                for t, y in zip(wt, wy):
-                    if t < o:
+                for tt, yy in zip(wt, wy):
+                    if tt < o:
                         pred = base
-                    elif t >= e:
-                        pred = base + F
+                    elif tt >= e:
+                        pred = base + amp
                     else:
-                        pred = base + F * _seg3_g((t - o) / span, shape)
-                    d = y - pred
+                        pred = base + amp * ramp_shape((tt - o) / span, shape)
+                    d = yy - pred
                     rss += d * d
                 if best_shape is None or rss < best_shape[0]:
                     best_shape = (rss, oi, ei)
@@ -863,21 +567,19 @@ def seg3_fit(tc, series, base, F, o0, t90):
     return {"o": tc[oi], "e": tc[ei], "shape": shape, "rss": rss,
             "rpp": rss / wlen if wlen > 0 else 999.0,
             "d_fit": tc[ei] - tc[oi],
-            "s_fit": F / (tc[ei] - tc[oi]) if tc[ei] > tc[oi] else 999.0}
+            "s_fit": amp / (tc[ei] - tc[oi]) if tc[ei] > tc[oi] else 999.0}
 
 
-def trans4_features(tc, sm, j0, t90, base, m3o, P):
-    """Level-crossing shape features (round 3): t10/t90 are the first
-    times the smoothed series reaches 10%/90% of the final level
-    (m3o - base). D5 is the t10->t90 duration with each
-    inter-reading gap capped at gap_cap days, so sparse sampling
-    cannot stretch a fast ramp into a long "rise". S_ls is the
-    least-squares slope over [t10, t90]. Returns (D5, S_ls), or
-    (None, None) when the crossings cannot be located."""
-    F = m3o - base
-    if F <= 0 or t90 is None:
+def cross_shape(tc, sm, j0, t90, base, m3o):
+    """Level-crossing shape features: time and slope from 10% to 90%
+    of the final level. Inter-reading gaps are capped at 5 days so
+    sparse sampling cannot stretch a fast ramp into a long 'rise'.
+    Returns (duration, slope) or (None, None) when the crossings
+    cannot be located."""
+    amp = m3o - base
+    if amp <= 0 or t90 is None:
         return None, None
-    lvl10 = base + 0.1 * F
+    lvl10 = base + 0.1 * amp
     t10 = None
     for i in range(j0, len(tc)):
         if sm[i] >= lvl10:
@@ -885,7 +587,7 @@ def trans4_features(tc, sm, j0, t90, base, m3o, P):
             break
     if t10 is None or t90 <= t10:
         return None, None
-    cap = P.get("trans4_gap_cap", 5.0)
+    cap = PARAMS["trans4_gap_cap"]
     pts = [t10]
     for i in range(len(tc)):
         if t10 < tc[i] < t90:
@@ -898,422 +600,241 @@ def trans4_features(tc, sm, j0, t90, base, m3o, P):
     idx = [i for i in range(len(tc)) if t10 <= tc[i] <= t90]
     if len(idx) < 3:
         return None, None
-    s_ls = slope_of([tc[i] for i in idx], [sm[i] for i in idx])
+    s_ls = slope([tc[i] for i in idx], [sm[i] for i in idx])
     return d5, s_ls
 
 
-def classify(t, v, P):
+def tail_rule(t, y):
+    """Rule C: a clear upward departure only at the very end, with
+    2-5 elevated active readings, whose midpoint bracket is under 7
+    days from the end. The very last reading may dip below threshold
+    (one low noise draw on an elevated reading), so a single skipped
+    trailing reading is allowed — but only for a 3+ reading tail, and
+    the pre-tail median must sit flat at the baseline, so an earlier
+    step or rise (or a restart transient that decayed) is rejected."""
+    base = med(y)
+    n = len(y)
+    thr = PARAMS["rule_c_thr"]
+    count = 0
+    i = n - 1
+    skipped = 0
+    while i >= 0:
+        if y[i] > base + thr:
+            count += 1
+            i -= 1
+        elif count == 0 and skipped == 0 and i == n - 1:
+            skipped += 1
+            i -= 1
+        else:
+            break
+    if count < 2 or count > 5:
+        return False
+    if skipped and count < 3:
+        return False
+    if t[-1] - t[n - 1 - skipped] > 2.0:
+        return False
+    first = i + 1
+    if first == 0:
+        return False
+    mid = (t[first - 1] + t[first]) / 2.0
+    if t[-1] - mid >= 7.0:
+        return False
+    pre = y[max(0, first - 10):first]
+    if len(pre) >= 5 and med(pre) - base > 0.12:
+        return False
+    return True
+
+
+def analyze_change(tc, yc, sm, t_raw, k, base):
+    """Shape, onset and confirmation for a detected split.
+
+    Returns (label, onset) when the change is confirmed, else None.
+    The split index k comes from the t-scan; everything here is
+    anchored on the walk-back onset o0 (where the smoothed series
+    first left the baseline) and on the level reached afterwards.
+    """
+    n = len(tc)
+    post_med = med(yc[k:])
+    o0 = walk_to_base(tc, sm, k, base, PARAMS["walk_margin"])
+    nz = med([abs(x - base) for x in sm[:k]]) if k > 0 else 0.0
+    j0 = 0
+    while j0 < n and tc[j0] < o0:
+        j0 += 1
+    post_o = yc[j0:] if j0 < n else yc[k:]
+    m1k, m3k = edge_meds(yc[k:])
+    m1o, m3o = edge_meds(post_o)
+    lvl90 = base + 0.9 * (m3o - base)
+    t90 = None
+    for i in range(j0, n):
+        if sm[i] >= lvl90:
+            t90 = tc[i]
+            break
+    trans90 = (t90 - o0) if t90 is not None else 0.0
+    t90_i = None
+    for i in range(j0, n):
+        if t90 is not None and tc[i] >= t90:
+            t90_i = i
+            break
+    if t90_i is not None and t90_i - j0 + 1 >= 3:
+        trans_slope = slope(tc[j0:t90_i + 1], sm[j0:t90_i + 1])
+    else:
+        trans_slope = 999.0
+    fit = None
+    if PARAMS["seg3_onset"]:
+        fit = ramp_fit(tc, yc, base, m3o - base, o0, t90)
+    o0b = walk_to_base(tc, sm, k, base, 0.02)
+    pk = max(sm[j0:]) if j0 < len(sm) else sm[-1]
+    pk_i = j0
+    for i in range(j0, len(sm)):
+        if sm[i] > sm[pk_i]:
+            pk_i = i
+    is_spike = (pk - base > 0.2
+                and m3o - base < PARAMS["spike_post_max"]
+                and pk - m3o > 0.15)
+    rise_k = m3k - m1k
+    rise_o = m3o - m1o
+    level_ok = (m3k - base > 0.15 or m3o - base > 0.15)
+    trans = tc[k] - o0
+    d5, s_ls = cross_shape(tc, sm, j0, t90, base, m3o)
+    if d5 is None or s_ls is None:
+        is_rise = (((trans > PARAMS["trans_days"]
+                     and trans_slope < PARAMS["slope_thr"])
+                    or rise_k > PARAMS["rise_min"]
+                    or (rise_o > PARAMS["rise_min"] and rise_k > 0.05)
+                    or trans90 > PARAMS["trans90_thr"])
+                   and level_ok)
+    else:
+        is_rise = ((d5 > PARAMS["trans4_d5_thr"]
+                    or (d5 > PARAMS["trans4_d5_min"]
+                        and s_ls <= PARAMS["trans4_s_thr"]))
+                   and level_ok)
+    gate_onset = None
+    if is_spike:
+        # A peak that falls back toward the baseline is a spike even
+        # when its up-ramp was slow enough to look like a rise. Its
+        # onset is the half-height bracket midpoint (see half_cross),
+        # not the baseline walk-back, which bimodal noise drags far
+        # from the spike.
+        onset = half_cross(tc, sm, base, pk, pk_i)
+    elif is_rise:
+        q = quad_cross(tc, sm, o0, base, t90)
+        if q is not None:
+            onset = q
+        else:
+            ln = line_cross(tc, yc, o0, base)
+            dep = first_sustained(tc, sm, base, nz, o0)
+            if dep is not None and dep < ln:
+                onset = dep if dep > ln - 5.0 else ln - 5.0
+            else:
+                onset = ln
+        gate_onset = onset
+        q2b = quad_cross(tc, sm, o0b, base, t90)
+        lnb = line_cross(tc, yc, o0b, base)
+        cand_b = q2b if q2b is not None else lnb
+        if (cand_b < onset
+                and cand_b >= o0 - PARAMS["qb3_maxback"]
+                and cand_b >= o0b - PARAMS["qb3_floor"]):
+            onset = cand_b
+        # Rise onset: the global flat-ramp-flat fit is the stronger
+        # estimator, but when it agrees with the local
+        # back-extrapolation the average of the two is the safer hedge
+        # — a lone fit can be pulled early on a long slow rise. When
+        # they disagree by more, the local estimate is the unreliable
+        # one, so the fit wins outright. (The local estimate is kept
+        # as a confirmation-gate candidate below.)
+        if fit is not None:
+            if abs(onset - fit["o"]) > PARAMS["seg3_disagree"]:
+                onset = fit["o"]
+            else:
+                onset = 0.5 * onset + 0.5 * fit["o"]
+    else:
+        onset = mid_cross(tc, sm, k, base, post_med)
+    fit_ok = is_rise or (m3o - base) >= PARAMS["seg3_step_f_min"]
+    if (fit is not None and fit_ok and PARAMS["seg3_avg"]
+            and not is_rise and not is_spike):
+        if (PARAMS["seg3_trust"]
+                and abs(onset - fit["o"]) > PARAMS["seg3_trust_d"]
+                and fit.get("rpp", 999.0) < PARAMS["seg3_trust_rpp"]):
+            onset = fit["o"]
+        else:
+            onset = 0.5 * onset + 0.5 * fit["o"]
+    src = gate_onset if gate_onset is not None else onset
+    gate_on = src if src >= o0 - 15.0 else o0 - 15.0
+    cands = [gate_on, tc[k]]
+    if fit is not None and fit_ok and PARAMS["seg3_gate"]:
+        cands.append(fit["o"] if fit["o"] >= o0 - 15.0 else o0 - 15.0)
+    confirmed = False
+    if PARAMS["confirm_gate"]:
+        for cand in cands:
+            pre_i = [i for i in range(n) if tc[i] < cand]
+            post_i = [i for i in range(n) if tc[i] >= cand]
+            if len(pre_i) >= PARAMS["gate_pre_n"] and len(post_i) >= 7:
+                pre_sp = cand - t_raw[0]
+                post_sp = t_raw[-1] - cand
+                post_mag = med([yc[i] for i in post_i]) - base
+                if (pre_sp >= PARAMS["gate_pre_span"]
+                        and post_sp >= PARAMS["gate_post_span"]
+                        and post_mag > PARAMS["mag_min"]):
+                    confirmed = True
+                    break
+    if not confirmed:
+        return None
+    if is_spike:
+        return "spike_recovery", onset
+    if is_rise:
+        return "sustained_rise", onset
+    return "step_stable", onset
+
+
+def decide(t, v):
+    """Classify one series. Returns (label, onset_time or None)."""
     n = len(t)
     y = [math.log10(x) if x > 0 else -6.0 for x in v]
-    # 1. floor / active split
-    if P["floor"] == "gap":
-        act, _fl = floor_gap(v, y)
-    elif P["floor"] == "ref":
-        act = floor_ref(y)
-    else:  # both: gap split, then ref drop on the remainder
-        act, _fl = floor_gap(v, y)
-        ya_tmp = [y[i] for i in act]
-        m = median(ya_tmp)
-        act = [i for i in act if y[i] >= m - 1.2]
+    act = split_floor(v, y)
     ta = [t[i] for i in act]
     ya = [y[i] for i in act]
     na = len(ta)
-    # 2. rules A / B (glitches still count here)
     if na < 15:
         return "insufficient_data", None
     if ta[-1] - ta[0] < 14.0:
         return "insufficient_data", None
-    # 3. glitch removal (level analysis only)
-    keep = remove_glitches(ta, ya)
+    keep = drop_glitch(ta, ya)
     tc = [ta[i] for i in keep]
     yc = [ya[i] for i in keep]
     if len(tc) < 13:
         return "insufficient_data", None
-    sm = med_filter(yc, 5)
-    # 4. rule C first
-    if P.get("rule_c_v3"):
-        if rule_c3(tc, yc, P):
-            return "insufficient_data", None
-    elif P.get("rule_c_v2"):
-        if rule_c2(tc, yc, P):
-            return "insufficient_data", None
-    elif rule_c(tc, yc):
+    sm = smooth(yc)
+    if PARAMS["rule_c_v3"] and tail_rule(tc, yc):
         return "insufficient_data", None
-    # 5. change detection
-    k = None
-    base = None
-    if P["detect"] == "stepscan":
-        res = best_step(tc, sm)
-        if res is not None:
-            kk, shift, z = res
-            # magnitude gate uses MEDIAN shifts (robust): the mean
-            # shift understates small steps (dev-4: mean 0.073 but
-            # median 0.093) and would reject genuine changes.
-            pre_med = median(yc[:kk])
-            post_med = median(yc[kk:])
-            tail = yc[-max(3, len(yc) // 5):]
-            end_shift = median(tail) - pre_med
-            med_shift = post_med - pre_med
-            mag = med_shift if med_shift > end_shift else end_shift
-            if z > P["step_z"] and mag > P["mag_min"]:
-                k = kk
-                base = pre_med
-                # minq: a late split contaminates the baseline with
-                # risen readings (slow/accel rise); the first
-                # quarter is always pre-onset in the generator, so
-                # take the lower of the two as the baseline.
-                if P.get("base_mode", "k") == "minq":
-                    nq = max(6, len(yc) // 4)
-                    base = min(base, median(yc[:nq]))
-    else:  # threshold crossing on the smoothed series
-        nb = max(6, len(yc) // 5)
-        base = median(yc[:nb])
-        nz = median([abs(x - base) for x in yc[:nb]])
-        th = base + max(0.1, nz * P["thresh_k"])
-        w = P["confirm_win"]
-        for i in range(len(tc) - w):
-            if sm[i] > th and sm[i + w] > th:
-                k = i
-                break
-    if k is not None:
-        post_med = median(yc[k:])
-        o0 = walkback(tc, sm, k, base, P.get("walk_margin", 0.05))
-        # baseline noise (smoothed pre-change segment) for the
-        # noise-adaptive departure onset
-        nz = median([abs(x - base) for x in sm[:k]]) if k > 0 else 0.0
-        j0 = 0
-        while j0 < len(tc) and tc[j0] < o0:
-            j0 += 1
-        post_o = yc[j0:] if j0 < len(tc) else yc[k:]
-        m1k, m3k = thirds(yc[k:])
-        m1o, m3o = thirds(post_o)
-        rise_k = m3k - m1k
-        rise_o = m3o - m1o
-        # t90: first time the smoothed series reaches 90% of the
-        # final level (used by the trans90 shape and the quad2 onset)
-        lvl90 = base + 0.9 * (m3o - base)
-        t90 = None
-        for i in range(j0, len(tc)):
-            if sm[i] >= lvl90:
-                t90 = tc[i]
-                break
-        trans90 = (t90 - o0) if t90 is not None else 0.0
-        # transition slope: least-squares slope of the smoothed
-        # series over [o0, t90]. A step ramp climbs steeply
-        # (typically >0.08 dex/day); a rise climbs at its rate
-        # (typically <0.07). Used by the trans3s shape.
-        t90_i = None
-        for i in range(j0, len(tc)):
-            if t90 is not None and tc[i] >= t90:
-                t90_i = i
-                break
-        if t90_i is not None and t90_i - j0 + 1 >= 3:
-            trans_slope = slope_of(tc[j0:t90_i + 1], sm[j0:t90_i + 1])
-        else:
-            trans_slope = 999.0
-        # seg3 model fit (round 4): second onset opinion + gate
-        # candidate, fitted on the raw series. None for spikes
-        # (F ~ 0) or when the candidate windows are empty.
-        seg3 = None
-        if P.get("seg3_onset", True):
-            seg3 = seg3_fit(tc, yc, base, m3o - base, o0, t90)
-        # o0b: walk-back with a tighter margin (0.02 dex) — fires
-        # earlier on slow rises; used only as the anchor for the
-        # reported rise onset (qb2), never for the shape.
-        o0b = walkback(tc, sm, k, base, 0.02)
-        # spike: post segment peaks far above the final level and the
-        # final level is back near the baseline
-        pk = max(sm[j0:]) if j0 < len(sm) else sm[-1]
-        is_spike = (pk - base > 0.2 and m3o - base < 0.2
-                    and pk - m3o > 0.15)
-        if P["shape"] == "thirds":
-            is_rise = ((rise_k > P["rise_min"]
-                        or (rise_o > P["rise_min"] and rise_k > 0.05))
-                       and (m3k - base > 0.15 or m3o - base > 0.15))
-        elif P["shape"] == "trans":
-            # transition time: a step jumps from baseline to final in
-            # ~1-3 days; a rise climbs over days/weeks. tc[k] is the
-            # split (mid-change), o0 is where the level first left
-            # baseline, so tc[k]-o0 is the transition duration.
-            trans = tc[k] - o0
-            is_rise = (trans > P["trans_days"]
-                       and (m3k - base > 0.15 or m3o - base > 0.15))
-        elif P["shape"] == "trans3x":
-            # trans3 + slope guard on the trans clause + a trans90
-            # clause: a long time to 90% of the final level is a
-            # rise even when the split sits early (trans small) and
-            # the post-split segment is already flat (rise_k small).
-            trans = tc[k] - o0
-            is_rise = (((trans > P["trans_days"]
-                         and trans_slope < P.get("slope_thr", 0.08))
-                        or rise_k > P["rise_min"]
-                        or (rise_o > P["rise_min"] and rise_k > 0.05)
-                        or trans90 > P.get("trans90_thr", 8.0))
-                       and (m3k - base > 0.15 or m3o - base > 0.15))
-        elif P["shape"] == "trans4":
-            # D5/S_ls level-crossing shape (round 3): the climb from
-            # 10% to 90% of the final level, with inter-reading gaps
-            # capped at 5d so sparse sampling cannot stretch a fast
-            # ramp into a long "rise". A rise takes >7d (or >4d at
-            # a slope <= 0.10 dex/day); a step ramp completes faster
-            # or steeper. Falls back to trans3x when the crossings
-            # cannot be located (e.g. a spike: final level ~ base).
-            trans = tc[k] - o0
-            d5, s_ls = trans4_features(tc, sm, j0, t90, base, m3o, P)
-            if d5 is None or s_ls is None:
-                is_rise = (((trans > P["trans_days"]
-                             and trans_slope < P.get("slope_thr", 0.08))
-                            or rise_k > P["rise_min"]
-                            or (rise_o > P["rise_min"] and rise_k > 0.05)
-                            or trans90 > P.get("trans90_thr", 8.0))
-                           and (m3k - base > 0.15 or m3o - base > 0.15))
-            else:
-                is_rise = ((d5 > P.get("trans4_d5_thr", 7.0)
-                            or (d5 > P.get("trans4_d5_min", 4.0)
-                                and s_ls <= P.get("trans4_s_thr", 0.10)))
-                           and (m3k - base > 0.15 or m3o - base > 0.15))
-        elif P["shape"] == "trans3s":
-            # trans3 plus a transition-slope guard on the trans
-            # clause: a slow ramp step (steep slope) must not be
-            # called a rise by its duration alone.
-            trans = tc[k] - o0
-            is_rise = (((trans > P["trans_days"]
-                         and trans_slope < P.get("slope_thr", 0.07))
-                        or rise_k > P["rise_min"]
-                        or (rise_o > P["rise_min"] and rise_k > 0.05))
-                       and (m3k - base > 0.15 or m3o - base > 0.15))
-        elif P["shape"] == "trans3":
-            trans = tc[k] - o0
-            is_rise = (((trans > P["trans_days"])
-                        or rise_k > P["rise_min"]
-                        or (rise_o > P["rise_min"] and rise_k > 0.05))
-                       and (m3k - base > 0.15 or m3o - base > 0.15))
-        elif P["shape"] == "trans90":
-            # transition duration measured to 90% of the final level:
-            # a ramp step completes in <= ~8d (+ median-filter lag),
-            # a rise takes dur = F/rate days (typically 10-50d).
-            # A short transition can still be a rise if it is clearly
-            # curved (accelerating or slowing) rather than linear.
-            # mid-residual of the transition vs the chord o0 -> t90:
-            # convex (accel) or concave (slowing) => rise; ~0 => step
-            mid_res = 0.0
-            if t90 is not None and t90 - o0 > 4.0:
-                i0 = j0
-                i1 = 0
-                while i1 < len(tc) and tc[i1] < t90:
-                    i1 += 1
-                mid_i = [i for i in range(i0, i1)
-                         if (tc[i] - o0) > (t90 - o0) / 3.0
-                         and (tc[i] - o0) < 2.0 * (t90 - o0) / 3.0]
-                if len(mid_i) >= 2:
-                    vals = []
-                    for i in mid_i:
-                        chord = sm[i0] + (sm[i1 - 1] - sm[i0]) * \
-                            (tc[i] - o0) / max(1e-9, t90 - o0)
-                        vals.append(sm[i] - chord)
-                    mid_res = median(vals)
-            is_rise = ((trans90 > P.get("trans90_thr", 10.0))
-                       or (trans90 > 4.0
-                           and abs(mid_res) > P.get("curve_thr", 0.08)))
-        else:  # slope: post-onset keeps climbing at a clear rate
-            sl = slope_of(tc[j0:], post_o)
-            span_post = tc[-1] - tc[j0] if j0 < len(tc) else 0.0
-            is_rise = (sl > 0 and sl * span_post > P["rise_min"]
-                       and m3o - base > 0.15)
-        onset_gate = None  # qb3: gate keeps the o0-anchored onset
-        if is_rise:
-            mode = P["onset_rise"]
-            lb = P.get("line_bound", 0.05)
-            if mode == "walk":
-                onset = o0
-            elif mode == "depart":
-                dep = depart_onset(tc, sm, base, nz)
-                onset = dep if dep is not None else o0
-            elif mode == "departline":
-                dep = depart_onset(tc, sm, base, nz)
-                onset = line_onset(tc, yc,
-                                   dep if dep is not None else o0,
-                                   base, "linefree", lb)
-            elif mode == "hockey":
-                hk = hockey_onset(tc, sm, base, k)
-                onset = hk if hk is not None else o0
-            elif mode == "quad":
-                onset = quad_onset(tc, sm, o0, base)
-            elif mode == "depconf":
-                dep = depart_confirmed(tc, sm, base, nz, o0)
-                onset = dep if dep is not None else line_onset(
-                    tc, yc, o0, base, "linefree", lb)
-            elif mode == "qb3":
-                # qb from o0 for the GATE, but the reported onset
-                # may also use a line/quad2 anchored at o0b (the
-                # tighter-margin walk-back): it shortens the
-                # back-extrapolation on slow rises. The o0b onset
-                # is only accepted if it pulls back modestly (at
-                # most 10 days before o0) and never earlier than
-                # o0b - 5, so a wild early anchor cannot fabricate
-                # an onset. The gate keeps the o0-anchored onset.
-                q = quad2_onset(tc, sm, o0, base, t90)
-                if q is not None:
-                    onset = q
-                else:
-                    ln = line_onset(tc, yc, o0, base, "linefree", lb)
-                    dep = depart_confirmed(tc, sm, base, nz, o0)
-                    if dep is not None and dep < ln:
-                        onset = dep if dep > ln - 5.0 else ln - 5.0
-                    else:
-                        onset = ln
-                onset_gate = onset
-                q2b = quad2_onset(tc, sm, o0b, base, t90)
-                lnb = line_onset(tc, yc, o0b, base, "linefree", lb)
-                cand_b = q2b if q2b is not None else lnb
-                if (cand_b < onset
-                        and cand_b >= o0 - P.get("qb3_maxback", 10.0)
-                        and cand_b >= o0b - P.get("qb3_floor", 5.0)):
-                    onset = cand_b
-            elif mode == "qb2":
-                # qb anchored at o0b (the tighter-margin walk-back):
-                # the shape still uses o0, but the reported rise
-                # onset is refined from the earlier anchor, which
-                # shortens the back-extrapolation on slow rises.
-                q = quad2_onset(tc, sm, o0b, base, t90)
-                if q is not None:
-                    onset = q
-                else:
-                    ln = line_onset(tc, yc, o0b, base, "linefree", lb)
-                    dep = depart_confirmed(tc, sm, base, nz, o0)
-                    if dep is not None and dep < ln:
-                        onset = dep if dep > ln - 5.0 else ln - 5.0
-                    else:
-                        onset = ln
-            elif mode == "qb":
-                # quad2 for slow transitions, else lineback
-                q = quad2_onset(tc, sm, o0, base, t90)
-                if q is not None:
-                    onset = q
-                else:
-                    ln = line_onset(tc, yc, o0, base, "linefree", lb)
-                    dep = depart_confirmed(tc, sm, base, nz, o0)
-                    if dep is not None and dep < ln:
-                        onset = dep if dep > ln - 5.0 else ln - 5.0
-                    else:
-                        onset = ln
-            elif mode == "quad2":
-                # quadratic fit over the transition only, for slow
-                # transitions; falls back to the line
-                q = quad2_onset(tc, sm, o0, base, t90)
-                onset = q if q is not None else line_onset(
-                    tc, yc, o0, base, "linefree", lb)
-            elif mode == "lineback":
-                # line onset, pulled back toward a confirmed departure
-                # by at most 5 days (caps the damage of a too-early
-                # departure while keeping its fix for late lines)
-                ln = line_onset(tc, yc, o0, base, "linefree", lb)
-                dep = depart_confirmed(tc, sm, base, nz, o0)
-                if dep is not None and dep < ln:
-                    onset = dep if dep > ln - 5.0 else ln - 5.0
-                else:
-                    onset = ln
-            elif mode == "quaddep":
-                q = quad_onset(tc, sm, o0, base)
-                dep = depart_confirmed(tc, sm, base, nz, o0)
-                cands = [c for c in (q, dep) if c is not None]
-                if cands:
-                    onset = min(cands)
-                else:
-                    onset = line_onset(tc, yc, o0, base, "linefree", lb)
-            else:
-                onset = line_onset(tc, yc, o0, base, mode, lb)
-        elif is_spike:
-            onset = o0
-        else:
-            onset = step_onset_mid(tc, sm, k, base, post_med)
-        # round 4: average the qb3 / midpoint onset with the seg3
-        # model-fit onset (rises and steps only; never spikes -- a
-        # spike is not a ramp, its seg3 fit is meaningless).
-        # Rises always; steps only when the step is large enough
-        # for the seg3 fit to be reliable (SNR gate): the midpoint
-        # crossing is already near-exact for steps (dev-4: -0.14d),
-        # while the fit is unreliable at small F (dev-4 F=0.09: fit
-        # 10d early, average -5.22d, a dev FAIL). The synthetic steps
-        # the average helps all have F>=0.50, so the gate keeps them.
-        seg3_ok = is_rise or (m3o - base) >= P.get("seg3_step_f_min", 0.2)
-        if seg3 is not None and seg3_ok and P.get("seg3_avg", True):
-            # round 4 (k52): when the two onset estimators disagree
-            # hugely, one of them is catastrophically wrong -- the
-            # qb3 back-extrapolation from a very late walk-back
-            # anchor. A model fit with a low residual is evidence
-            # driven, so trust it outright instead of averaging.
-            if (P.get("seg3_trust", True)
-                    and abs(onset - seg3["o"])
-                    > P.get("seg3_trust_d", 15.0)
-                    and seg3.get("rpp", 999.0)
-                    < P.get("seg3_trust_rpp", 0.01)):
-                onset = seg3["o"]
-            else:
-                onset = 0.5 * onset + 0.5 * seg3["o"]
-        # confirmation from the onset. A wild early refined onset
-        # must not fabricate confirmation for a tail change, so the
-        # onset used for the gate is clamped to >= o0 - 15 days.
-        # qb3 reports a possibly earlier o0b-anchored onset but the
-        # gate keeps the o0-anchored one.
-        gate_src = onset_gate if onset_gate is not None else onset
-        gate_onset = gate_src if gate_src >= o0 - 15.0 else o0 - 15.0
-        confirmed = True
-        if P["confirm_gate"]:
-            confirmed = False
-            gate_cands = [gate_onset, tc[k]]
-            # round 4: a third gate candidate from the seg3 fit
-            # (clamped like the others). A slow/accel rise whose
-            # walk-back anchor is very late has almost no post-onset
-            # span under the qb3 anchor, so the gate rejects a real
-            # change; the model-fit onset is evidence-driven (it is
-            # only early when the data fits a ramp starting there),
-            # so it cannot fabricate confirmation for a tail change.
-            if seg3 is not None and (is_rise or (m3o - base) >= P.get("seg3_step_f_min", 0.2)) and P.get("seg3_gate", True):
-                seg3_gate = seg3["o"] if seg3["o"] >= o0 - 15.0 \
-                    else o0 - 15.0
-                gate_cands.append(seg3_gate)
-            for cand in gate_cands:
-                pre_i = [i for i in range(len(tc)) if tc[i] < cand]
-                post_i = [i for i in range(len(tc)) if tc[i] >= cand]
-                if len(pre_i) >= P.get("gate_pre_n", 6) and len(post_i) >= 7:
-                    # round 4 (k51): spans measure TIME coverage of the
-                    # observation window, so they use the raw series'
-                    # time range -- a floor gap must not shrink the
-                    # window (a slow rise whose early phase is floored
-                    # away still has full follow-up time after it).
-                    # Counts and magnitudes still use active readings.
-                    pre_sp = cand - t[0]
-                    post_sp = t[-1] - cand
-                    post_mag = median([yc[i] for i in post_i]) - base
-                    if (pre_sp >= P.get("gate_pre_span", 10.0)
-                            and post_sp >= P.get("gate_post_span", 14.0)
-                            and post_mag > P["mag_min"]):
-                        confirmed = True
-                        break
-        if confirmed:
-            if is_spike:
-                return "spike_recovery", onset
-            if is_rise:
-                return "sustained_rise", onset
-            return "step_stable", onset
-    # 6. standalone spike detector
+    found = best_split(tc, sm)
+    if found is not None:
+        k, _shift, z = found
+        pre_med = med(yc[:k])
+        post_med = med(yc[k:])
+        tail = yc[-max(3, len(yc) // 5):]
+        end_shift = med(tail) - pre_med
+        med_shift = post_med - pre_med
+        mag = med_shift if med_shift > end_shift else end_shift
+        strong = z > PARAMS["step_z"] and mag > PARAMS["mag_min"]
+        # A large sustained magnitude with a moderately significant
+        # split is a real change even when high noise dilutes the
+        # t-statistic below the strict bar (no_change series never
+        # reach this magnitude, so the relaxed gate cannot fire on
+        # them).
+        big = z > PARAMS["step_z_lo"] and mag > PARAMS["mag_big"]
+        if strong or big:
+            got = analyze_change(tc, yc, sm, t, k, pre_med)
+            if got is not None:
+                return got
     spike = None
-    if P.get("spike_standalone", True):
-        # round 4: try the pre-glitch-removal active series first.
-        # Glitch removal deletes genuine brief spike peaks (an
-        # isolated high reading is indistinguishable from a glitch
-        # locally), and detect_spike's own smoothed-peak guard
-        # already rejects single glitches. Fall back to the cleaned
-        # series so no current detection is lost.
-        if P.get("spike_pre_glitch", True):
-            sm_a = med_filter(ya, 5)
-            spike = detect_spike(ta, ya, sm_a, P)
+    if PARAMS["spike_standalone"]:
+        if PARAMS["spike_pre_glitch"]:
+            sm_a = smooth(ya)
+            spike = find_spike(ta, ya, sm_a)
         if spike is None:
-            spike = detect_spike(tc, yc, sm, P)
+            spike = find_spike(tc, yc, sm)
     if spike is not None:
         return "spike_recovery", spike
-    # 7. no change
     return "no_change", None
 
 
@@ -1334,7 +855,7 @@ def main():
                 data = json.load(f)
             t = [float(x) for x in data["timestamps"]]
             v = [float(x) for x in data["values"]]
-            label, onset = classify(t, v, PARAMS)
+            label, onset = decide(t, v)
         except Exception:
             label, onset = "no_change", None
         out = {"label": label, "onset_time": onset}
